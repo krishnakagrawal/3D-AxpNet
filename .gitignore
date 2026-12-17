@@ -1,0 +1,15 @@
+# Patient data and results must not be committed
+*.dcm
+*.dicom
+*.nii
+*.nii.gz
+data/
+runs/
+*.h5
+*.keras
+*.pkl
+
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/

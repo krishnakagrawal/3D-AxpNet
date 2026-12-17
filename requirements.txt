@@ -1,0 +1,8 @@
+tensorflow>=2.10
+numpy
+pandas
+scikit-image
+opencv-python
+pydicom
+tqdm
+nvidia-ml-py
