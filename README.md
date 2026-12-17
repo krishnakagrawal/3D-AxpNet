@@ -2,7 +2,6 @@
 
 TensorFlow code for **3D AxP-Net: A Lightweight Axial-Attention and Gated Dual-Path Network for 3D MRI Reconstruction**.
 
-![Architecture of 3D AxP-Net](assets/architecture.png)
 
 3D AxP-Net is an encoder-bottleneck-decoder network with 5.21M parameters:
 
