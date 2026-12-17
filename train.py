@@ -1,15 +1,17 @@
-"""Train and evaluate 3D AxP-Net on a folder of DICOM subjects.
+"""Train and evaluate 3D AxP-Net or a baseline on Duke Liver (DICOM) or CirrMRI600+ (PNG slices).
 
-Expected layout:  DATA_DIR/<subject>/...any sub-folders.../*.dcm
-Each MRI series becomes one sample. Subjects, not series, are split into
-training, validation and test sets.
+Every network gets the same input, loss, learning rate, early stopping, subject split and metrics.
+
+Duke layout:      DATA_DIR/<subject>/...any sub-folders.../*.dcm      (each MRI series is one sample)
+CirrMRI layout:   DATA_DIR/<subject>/images/*.png                     (each subject is one sample)
 
 Example:
-    python train.py --data-dir /path/to/data --out-dir runs/duke --slice-step 4
+    python train.py --model axpnet --dataset duke --data-dir /path/to/data --out-dir runs/duke_axpnet --slice-step 4
 """
 import argparse
 import json
 import os
+import re
 import time
 from collections import defaultdict
 
@@ -22,13 +24,18 @@ from skimage.metrics import peak_signal_noise_ratio, structural_similarity
 from skimage.transform import resize
 from tqdm import tqdm
 
+from baselines import (build_denseunet, build_gan_discriminator, build_gan_generator,
+                       build_hybridunet, build_unet, build_vae)
 from model import build_axpnet
+
+MODELS = {"axpnet": build_axpnet, "vae": build_vae, "gan": build_gan_generator, "unet": build_unet,
+          "denseunet": build_denseunet, "hybridunet": build_hybridunet}
 
 VOLUME_SIZE = (64, 128, 128)  # D, H, W
 
 
 # ---------------------------------------------------------------- data
-def find_series(subject_dir):
+def find_dicom_series(subject_dir):
     """Group the DICOM files of one subject by SeriesInstanceUID, skipping mask folders."""
     series = defaultdict(list)
     for root, _, files in os.walk(subject_dir):
@@ -46,8 +53,18 @@ def find_series(subject_dir):
     return series
 
 
-def load_volume(paths, min_slices):
-    """Load one series as a [0, 1] volume of VOLUME_SIZE, or None if it is unusable."""
+def find_png_slices(subject_dir):
+    """Return the PNG slices of one subject in numerical order (slice_2 before slice_10)."""
+    folder = os.path.join(subject_dir, "images")
+    if not os.path.isdir(folder):
+        return {}
+    names = [n for n in os.listdir(folder) if n.lower().endswith(".png")]
+    names.sort(key=lambda n: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", n.lower())])
+    return {"images": [os.path.join(folder, n) for n in names]}
+
+
+def read_dicom_slices(paths):
+    """Return the slices of one series sorted by position, or None if a file is not a 2D image."""
     slices = []
     for path in paths:
         ds = pydicom.dcmread(path)
@@ -59,12 +76,22 @@ def load_volume(paths, min_slices):
         if position is None:
             position = getattr(ds, "InstanceNumber", None)
         slices.append((float(position) if position is not None else len(slices), img))
-    if len(slices) < min_slices:
-        return None
-
     slices.sort(key=lambda item: item[0])
+    return [img for _, img in slices]
+
+
+def read_png_slices(paths):
+    images = [cv2.imread(p, cv2.IMREAD_GRAYSCALE) for p in paths]
+    return None if any(img is None for img in images) else [img.astype(np.float32) for img in images]
+
+
+DATASETS = {"duke": (find_dicom_series, read_dicom_slices), "cirrmri": (find_png_slices, read_png_slices)}
+
+
+def build_volume(slices):
+    """Normalize, resize and stack the slices into a [0, 1] volume of VOLUME_SIZE."""
     out = []
-    for _, img in slices:
+    for img in slices:
         img = (img - img.min()) / (img.max() - img.min() + 1e-8)
         out.append(cv2.resize(img, (VOLUME_SIZE[2], VOLUME_SIZE[1]), interpolation=cv2.INTER_AREA))
     vol = np.stack(out)
@@ -123,6 +150,11 @@ def combined_loss(y_true, y_pred):
     return mae + 0.5 * (1.0 - ssim) + 0.1 * mse
 
 
+def discriminator_loss(real, fake):
+    bce = tf.keras.losses.BinaryCrossentropy()
+    return bce(tf.ones_like(real), real) + bce(tf.zeros_like(fake), fake)
+
+
 def compute_metrics(target, pred):
     """Metrics for one volume. Dice compares voxels brighter than 0.5; it is not organ segmentation."""
     a, b = target > 0.5, pred > 0.5
@@ -165,6 +197,8 @@ class PowerMeter:
 # ---------------------------------------------------------------- main
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--model", choices=sorted(MODELS), required=True)
+    p.add_argument("--dataset", choices=sorted(DATASETS), required=True)
     p.add_argument("--data-dir", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--slice-step", type=int, required=True,
@@ -173,7 +207,7 @@ def parse_args():
     p.add_argument("--patience", type=int, default=15)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--min-slices", type=int, default=16, help="ignore series with fewer slices")
+    p.add_argument("--min-slices", type=int, default=16, help="ignore volumes with fewer slices")
     p.add_argument("--val-fraction", type=float, default=0.1)
     p.add_argument("--test-fraction", type=float, default=0.2)
     p.add_argument("--seed", type=int, default=0)
@@ -191,39 +225,68 @@ def main():
     subjects = sorted(d for d in os.listdir(args.data_dir) if os.path.isdir(os.path.join(args.data_dir, d)))
     parts = dict(zip(("train", "val", "test"),
                      split_subjects(subjects, args.val_fraction, args.test_fraction, args.seed)))
+    find, read = DATASETS[args.dataset]
     data = {}
     for part, names in parts.items():
         data[part] = []
         for subject in tqdm(names, desc=f"Loading {part}"):
-            for uid, paths in find_series(os.path.join(args.data_dir, subject)).items():
+            for uid, paths in find(os.path.join(args.data_dir, subject)).items():
                 try:
-                    vol = load_volume(paths, args.min_slices)
+                    slices = read(paths)
+                    if slices is None or len(slices) < args.min_slices:
+                        continue
+                    vol = build_volume(slices)
                 except Exception as err:
                     print(f"Skipping series {uid} of {subject}: {err}")
                     continue
-                if vol is not None:
-                    data[part].append((f"{subject}/{uid}", vol))
-        print(f"{part}: {len(names)} subjects, {len(data[part])} series")
+                data[part].append((f"{subject}/{uid}", vol))
+        print(f"{part}: {len(names)} subjects, {len(data[part])} volumes")
         if not data[part]:
-            raise SystemExit(f"No usable series in the {part} set.")
+            raise SystemExit(f"No usable volumes in the {part} set.")
     with open(os.path.join(args.out_dir, "config.json"), "w") as f:
         json.dump({**vars(args), "split": {k: [str(s) for s in v] for k, v in parts.items()}}, f, indent=2)
 
     train_ds = make_dataset(data["train"], args.slice_step, args.batch_size, True, args.seed)
     val_ds = make_dataset(data["val"], args.slice_step, args.batch_size, False, args.seed)
 
-    model = build_axpnet((*VOLUME_SIZE, 3))
-    print(f"Parameters: {model.count_params():,}")
-    schedule = tf.keras.optimizers.schedules.ExponentialDecay(args.lr, 1000, 0.96, staircase=True)
-    optimizer = tf.keras.optimizers.Adam(schedule, clipvalue=1.0)
+    model = MODELS[args.model]((*VOLUME_SIZE, 3))
+    print(f"{args.model}: {model.count_params():,} parameters")
 
-    @tf.function
-    def train_step(x, y):
-        with tf.GradientTape() as tape:
-            loss = combined_loss(y, model(x, training=True))
-        grads = tape.gradient(loss, model.trainable_variables)
-        optimizer.apply_gradients(zip(grads, model.trainable_variables))
-        return loss
+    def make_optimizer(**kwargs):
+        schedule = tf.keras.optimizers.schedules.ExponentialDecay(args.lr, 1000, 0.96, staircase=True)
+        return tf.keras.optimizers.Adam(schedule, clipvalue=1.0, **kwargs)
+
+    if args.model == "gan":
+        discriminator = build_gan_discriminator((*VOLUME_SIZE, 1))
+        optimizer, d_optimizer = make_optimizer(beta_1=0.5), make_optimizer(beta_1=0.5)
+
+        @tf.function
+        def train_step(x, y):
+            with tf.GradientTape() as tape:
+                d_loss = discriminator_loss(discriminator(y, training=True),
+                                            discriminator(model(x, training=False), training=True))
+            grads = tape.gradient(d_loss, discriminator.trainable_variables)
+            d_optimizer.apply_gradients(zip(grads, discriminator.trainable_variables))
+            with tf.GradientTape() as tape:
+                pred = model(x, training=True)
+                fake = discriminator(pred, training=False)
+                adversarial = tf.keras.losses.BinaryCrossentropy()(tf.ones_like(fake), fake)
+                loss = combined_loss(y, pred)
+                total = adversarial + 10.0 * loss
+            grads = tape.gradient(total, model.trainable_variables)
+            optimizer.apply_gradients(zip(grads, model.trainable_variables))
+            return loss
+    else:
+        optimizer = make_optimizer()
+
+        @tf.function
+        def train_step(x, y):
+            with tf.GradientTape() as tape:
+                loss = combined_loss(y, model(x, training=True))
+                total = loss + tf.add_n(model.losses) if model.losses else loss  # KL term of the VAE
+            grads = tape.gradient(total, model.trainable_variables)
+            optimizer.apply_gradients(zip(grads, model.trainable_variables))
+            return loss
 
     @tf.function
     def val_step(x, y):
@@ -259,14 +322,14 @@ def main():
     for name, vol in tqdm(data["test"], desc="Testing"):
         x, _ = make_sample(vol, args.slice_step)
         pred = model(x[None], training=False).numpy()[0, ..., 0]
-        rows.append({"series": name, "method": "AxP-Net", **compute_metrics(vol, pred)})
-        rows.append({"series": name, "method": "Linear interpolation", **compute_metrics(vol, x[..., 0])})
+        rows.append({"volume": name, "method": args.model, **compute_metrics(vol, pred)})
+        rows.append({"volume": name, "method": "Linear interpolation", **compute_metrics(vol, x[..., 0])})
     results = pd.DataFrame(rows)
     results.to_csv(os.path.join(args.out_dir, "test_results.csv"), index=False)
-    print(results.drop(columns="series").groupby("method").agg(["mean", "std"]).T.to_string())
+    print(results.drop(columns="volume").groupby("method").agg(["mean", "std"]).T.to_string())
 
     with open(os.path.join(args.out_dir, "efficiency.json"), "w") as f:
-        json.dump({"parameters": model.count_params(), "train_time_ks": train_seconds / 1000, **meter.report()},
+        json.dump({"model": args.model, "parameters": model.count_params(), "train_time_ks": train_seconds / 1000, **meter.report()},
                   f, indent=2)
 
 
